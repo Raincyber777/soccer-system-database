@@ -25,12 +25,14 @@ router.register('portal/player-stats', views.PlayerMatchStatViewSet, basename='p
 router.register('portal/live-streams', views.LiveStreamViewSet, basename='live-stream')
 router.register('portal/selection-scores', views.SelectionScoreViewSet, basename='selection-score')
 router.register('portal/selection-best', views.SelectionBestViewSet, basename='selection-best')
+router.register('portal/photos', views.TournamentPhotoViewSet, basename='photo')
 router.register('registrations', views.RegistrationViewSet, basename='registration')
 
 urlpatterns = [
     path('', include(router.urls)),
     path('portal/publicity/players/', views.publicity_players, name='publicity-players'),
     path('portal/publicity/coaches/', views.publicity_coaches, name='publicity-coaches'),
+    path('portal/selection-public/', views.selection_public, name='selection-public'),
     path('portal/stats/ranking/', views.stats_ranking, name='stats-ranking'),
     path('portal/stats/standings/', views.stats_standings, name='stats-standings'),
     path('portal/stats/group-goals/', views.stats_group_goals, name='stats-group-goals'),

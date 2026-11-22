@@ -10,7 +10,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
 from apps.common.permissions import (
-    IsAdminRole,
+    IsAdminRole, IsSchoolAdminRole,
     IsStaffOrTeamOwner, IsAuthenticatedRole, IsStaffOrReadOnly, IsStaffRole, apply_region_scope,
 )
 from apps.accounts.models import log_action
@@ -20,6 +20,7 @@ from .models import (
     Banner, BestLineup, Coach, GoalRecord, Highlight, LiveStream, Match, MatchEvent,
     MatchResult, News, Partner, Penalty, Player, PlayerMatchStat, Policy, Referee,
     Registration, ReviewLog, SelectionBest, SelectionScore, Team, Tournament,
+    TournamentPhoto,
 )
 from .serializers import (
     BannerSerializer, BestLineupSerializer, BestLineupWriteSerializer, CoachSerializer,
@@ -28,6 +29,7 @@ from .serializers import (
     PenaltySerializer, PlayerMatchStatSerializer, PlayerSerializer, PolicySerializer,
     RefereeSerializer, RegistrationListSerializer, RegistrationSerializer,
     RegistrationWriteSerializer, SelectionBestSerializer, SelectionScoreSerializer,
+    TournamentPhotoSerializer,
     TeamSerializer, TournamentSerializer,
 )
 
@@ -884,16 +886,111 @@ class RegistrationViewSet(viewsets.ModelViewSet):
         return response
 
 
+class TournamentPhotoViewSet(PublishedOrStaffMixin, viewsets.ModelViewSet):
+    """赛事照片墙：公开仅见已发布，管理端 CRUD（图片经通用上传取 URL 后写入）"""
+    queryset = TournamentPhoto.objects.select_related('tournament')
+    serializer_class = TournamentPhotoSerializer
+    permission_classes = [IsStaffOrReadOnly]
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        if tournament := self.request.query_params.get('tournament'):
+            qs = qs.filter(tournament_id=tournament)
+        return qs
+
+
 class SelectionScoreViewSet(viewsets.ModelViewSet):
+    """遴选评分：三级流程 对齐业务流程图
+    市管录入参评记录（school_pending）→ 校管初审（本校）→ 市级初选/复选评分 → 省级确认 → 公示（门户公示）"""
     queryset = SelectionScore.objects.all()
     serializer_class = SelectionScoreSerializer
     permission_classes = [IsStaffOrReadOnly]
 
+    def get_permissions(self):
+        # 精准权限：校管仅校级初审动作；创建评分记录仅市州 / 省级；确认与公示仅省级
+        if self.action == 'school_review':
+            return [IsSchoolAdminRole()]
+        if self.action in ('first_review', 'second_review'):
+            return [IsAuthenticatedRole()]  # action 内再按角色校验并提示
+        if self.action in ('confirm', 'publicize'):
+            return [IsAdminRole()]
+        return super().get_permissions()
+
     def get_queryset(self):
-        qs = super().get_queryset().select_related('player').order_by('-total')
+        qs = super().get_queryset().select_related('player', 'player__school', 'player__team').order_by('-total')
+        user = self.request.user
+        # 数据域（不可越权）：校管仅本校球员、市管仅本区域球员
+        if user.is_authenticated and user.role == 'school_admin':
+            qs = qs.filter(player__school_id=user.school_id)
+        elif user.is_authenticated and user.role == 'city':
+            qs = qs.filter(player__school__city_code=user.region_code)
         if group_type := self.request.query_params.get('group_type'):
             qs = qs.filter(group_type=group_type)
+        if status := self.request.query_params.get('status'):
+            qs = qs.filter(status=status)
+        if player_name := self.request.query_params.get('player_name'):
+            qs = qs.filter(player__name__icontains=player_name)
         return qs
+
+    def _transition(self, request, from_status, to_approved, to_rejected, label):
+        record = self.get_object()
+        result = request.data.get('result')
+        reason = request.data.get('reason', '')
+        if result not in ('approve', 'reject'):
+            raise ValidationError({'result': '必须是 approve 或 reject'})
+        if record.status != from_status:
+            raise ValidationError({'status': '该记录当前状态不允许此操作'})
+        record.status = to_approved if result == 'approve' else to_rejected
+        record.save(update_fields=['status'])
+        verb = '通过' if result == 'approve' else '驳回'
+        log_action(request, f'{verb}了遴选记录（{label}）：{record.player_name}')
+        return Response(SelectionScoreSerializer(record, context={'request': request}).data)
+
+    @action(detail=True, methods=['post'], url_path='school-review')
+    def school_review(self, request, pk=None):
+        """校级初审：仅校管且本校球员，通过后进入市级遴选池"""
+        if request.user.role != 'school_admin':
+            raise PermissionDenied('仅校级管理员可执行遴选校级初审')
+        return self._transition(request, 'school_pending', 'pending', 'school_rejected', '校级初审')
+
+    @action(detail=True, methods=['post'], url_path='first-review')
+    def first_review(self, request, pk=None):
+        """市级初选：初选评分通过后进入复选"""
+        if request.user.role not in ('city', 'admin'):
+            raise PermissionDenied('仅市州 / 省级管理员可执行市级初选')
+        return self._transition(request, 'pending', 'first_passed', 'rejected', '市级初选')
+
+    @action(detail=True, methods=['post'], url_path='second-review')
+    def second_review(self, request, pk=None):
+        """市级复选：复选通过后提交省级确认"""
+        if request.user.role not in ('city', 'admin'):
+            raise PermissionDenied('仅市州 / 省级管理员可执行市级复选')
+        return self._transition(request, 'first_passed', 'second_passed', 'rejected', '市级复选')
+
+    @action(detail=True, methods=['post'], url_path='confirm')
+    def confirm(self, request, pk=None):
+        """省级确认：确认无误后进入待公示"""
+        if request.user.role != 'admin':
+            raise PermissionDenied('仅省级管理员可执行遴选确认')
+        return self._transition(request, 'second_passed', 'confirmed', 'second_passed', '省级确认')
+
+    @action(detail=True, methods=['post'], url_path='publicize')
+    def publicize(self, request, pk=None):
+        """门户公示：省级确认后公布到门户（confirmed → publicized）"""
+        if request.user.role != 'admin':
+            raise PermissionDenied('仅省级管理员可公布遴选结果')
+        record = self.get_object()
+        if record.status != 'confirmed':
+            raise ValidationError({'status': '仅省级确认过的记录可公布'})
+        record.status = 'publicized'
+        record.save(update_fields=['status'])
+        log_action(request, f'公布了遴选结果：{record.player_name}')
+        return Response(SelectionScoreSerializer(record, context={'request': request}).data)
+
+    def perform_create(self, serializer):
+        # 市管 / 省级录入参评记录：初始进入校级初审池，校审通过后才进入市级遴选评分
+        record = serializer.save(status='school_pending')
+        log_action(self.request, f'录入遴选参评记录（待校级初审）：{record.player_name}')
 
 
 class SelectionBestViewSet(viewsets.ModelViewSet):
@@ -925,6 +1022,33 @@ def publicity_players(request):
         qs = qs.filter(team__group_type=group_type)
     page = EnvelopePagination().paginate_queryset(qs.order_by('id'), request)
     return Response(PlayerSerializer(page, many=True).data)
+
+
+@api_view(['GET'])
+@permission_classes([AllowAny])
+def selection_public(request):
+    """门户遴选公示：省级确认并公布（publicized）的遴选结果，无需登录"""
+    from apps.common.pagination import EnvelopePagination
+    qs = SelectionScore.objects.filter(status='publicized').select_related(
+        'player', 'player__team', 'player__school').order_by('-total')
+    if group_type := request.query_params.get('group_type'):
+        qs = qs.filter(group_type=group_type)
+    page = EnvelopePagination().paginate_queryset(qs, request)
+    items = [
+        {
+            'id': rec.id,
+            'player_name': rec.player.name,
+            'team_name': rec.player.team.name if rec.player.team else '',
+            'school_name': rec.player.school.name if rec.player.school else '',
+            'group_type': rec.group_type,
+            'group_type_display': rec.get_group_type_display(),
+            'technical': str(rec.technical),
+            'physical': str(rec.physical),
+            'total': str(rec.total),
+        }
+        for rec in page
+    ]
+    return Response(items)
 
 
 @api_view(['GET'])

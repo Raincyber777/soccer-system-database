@@ -7,6 +7,7 @@ from .models import (
     Banner, BestLineup, BestLineupPlayer, Coach, GoalRecord, Highlight, LiveStream,
     Match, MatchEvent, MatchResult, News, Partner, Penalty, Player, PlayerMatchStat, Policy, Referee,
     Registration, RegistrationPlayer, ReviewLog, SelectionBest, SelectionScore, Team, Tournament,
+    TournamentPhoto,
 )
 
 
@@ -315,15 +316,27 @@ class BestLineupWriteSerializer(serializers.ModelSerializer):
             })
 
 
+class TournamentPhotoSerializer(serializers.ModelSerializer):
+    """赛事照片：tournament_name 供门户与管理端展示"""
+
+    tournament_name = serializers.CharField(source='tournament.name', read_only=True)
+
+    class Meta:
+        model = TournamentPhoto
+        fields = ['id', 'tournament', 'tournament_name', 'title', 'image', 'sort',
+                  'is_published', 'created_at']
+
+
 class SelectionScoreSerializer(serializers.ModelSerializer):
     player_name = serializers.CharField(read_only=True)
     player_team = serializers.CharField(source='player.team.name', read_only=True, default='')
+    player_school = serializers.CharField(source='player.school.name', read_only=True, default='')
     group_type_display = serializers.CharField(source='get_group_type_display', read_only=True)
 
     class Meta:
         model = SelectionScore
-        fields = ['id', 'player', 'player_name', 'player_team', 'group_type', 'group_type_display',
-                  'technical', 'physical', 'total', 'status', 'created_at']
+        fields = ['id', 'player', 'player_name', 'player_team', 'player_school', 'group_type',
+                  'group_type_display', 'technical', 'physical', 'total', 'status', 'created_at']
 
 
 class SelectionBestSerializer(serializers.ModelSerializer):

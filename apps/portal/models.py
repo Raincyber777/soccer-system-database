@@ -664,6 +664,26 @@ class BestLineupPlayer(models.Model):
         ordering = ['sort']
 
 
+class TournamentPhoto(models.Model):
+    """赛事照片墙：按赛事分组的相册（独立于精彩瞬间），发布后门户公开展示"""
+
+    tournament = models.ForeignKey(Tournament, verbose_name='关联赛事', on_delete=models.PROTECT,
+                                   related_name='photos')
+    title = models.CharField('照片标题', max_length=100, blank=True, default='')
+    image = models.CharField('图片地址', max_length=500)
+    sort = models.IntegerField('排序', default=0)
+    is_published = models.BooleanField('已发布', default=True, db_index=True)
+    created_at = models.DateTimeField('创建时间', auto_now_add=True)
+
+    class Meta:
+        db_table = 'portal_tournament_photo'
+        verbose_name = '赛事照片'
+        ordering = ['sort', '-created_at']
+
+    def __str__(self):
+        return self.title or f'{self.tournament.name} 照片'
+
+
 class SelectionScore(models.Model):
     """遴选评分：技评 + 体能"""
 
