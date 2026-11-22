@@ -15,6 +15,7 @@ class User(AbstractUser):
         PROVINCE = 'province', '省级内容发布'
         CITY = 'city', '市州管理员'
         SCHOOL = 'school', '球队负责人'
+        SCHOOL_ADMIN = 'school_admin', '校级管理员'
         ATHLETE = 'athlete', '学生运动员'
         COACH = 'coach', '教练员'
         PERSONAL = 'personal', '个人用户'
@@ -28,6 +29,10 @@ class User(AbstractUser):
     region_code = models.CharField('所属市州区划代码', max_length=6, null=True, blank=True, db_index=True)
     region_name = models.CharField('所属市州名', max_length=30, blank=True, default='')
     unit_name = models.CharField('所属机构/单位', max_length=100, blank=True, default='')
+    # 校级管理员数据域：绑定本校（自助注册后由市州审核激活，激活前 is_active=False 不可登录）
+    school = models.ForeignKey('common.School', verbose_name='任职学校', on_delete=models.PROTECT,
+                               null=True, blank=True, related_name='admins')
+    school_name = models.CharField('任职学校名', max_length=100, blank=True, default='')
 
     class Meta:
         db_table = 'accounts_user'

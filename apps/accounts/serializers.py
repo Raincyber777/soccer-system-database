@@ -5,7 +5,7 @@ from rest_framework import serializers
 
 User = get_user_model()
 
-ALLOWED_REGISTER_ROLES = ('school', 'athlete', 'coach')
+ALLOWED_REGISTER_ROLES = ('school', 'athlete', 'coach', 'school_admin')
 
 
 class UserSerializer(serializers.ModelSerializer):
@@ -21,7 +21,7 @@ class UserSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'username', 'role', 'role_display', 'persona', 'real_name',
             'phone', 'email', 'region_code', 'region_name', 'unit_name', 'id_card',
-            'id_card_masked', 'is_active', 'is_superuser', 'date_joined',
+            'school_name', 'id_card_masked', 'is_active', 'is_superuser', 'date_joined',
         ]
         read_only_fields = ['id', 'is_superuser', 'date_joined']
 
@@ -68,6 +68,8 @@ class RegisterSerializer(serializers.ModelSerializer):
         from apps.common.models import School
 
         school_code = attrs.pop('school_code', '')
+        if attrs.get('role') == 'school_admin' and not school_code:
+            raise serializers.ValidationError({'school_code': '校级管理员注册必须绑定任职学校'})
         if school_code:
             school = School.objects.filter(code=school_code, is_active=True).first()
             if not school:
@@ -83,6 +85,15 @@ class RegisterSerializer(serializers.ModelSerializer):
         # 球队负责人把所属单位定为学校，便于展示与归属
         if school and user.role == 'school':
             user.unit_name = school.name
+        # 校级管理员：绑定本校、归属学校所在市州（供市州数据域可见），
+        # 注册后处于待审核态（is_active=False），由市州管理员审核激活后方可登录
+        if school and user.role == 'school_admin':
+            user.school = school
+            user.school_name = school.name
+            user.unit_name = school.name
+            user.region_code = school.city_code
+            user.region_name = school.city_name
+            user.is_active = False
         user.save()
         return user
 

@@ -57,6 +57,13 @@ class IsAuthenticatedRole(BasePermission):
         return bool(request.user and request.user.is_authenticated)
 
 
+class IsSchoolAdminRole(BasePermission):
+    message = '仅校级管理员可执行此操作'
+
+    def has_permission(self, request, view):
+        return bool(request.user and request.user.is_authenticated and request.user.role == 'school_admin')
+
+
 def apply_region_scope(user, queryset, field='city_code'):
     """数据域过滤：city 只看本区域，admin/其他看全部（列表侧再按需收紧）"""
     if user.is_authenticated and user.role == 'city' and user.region_code:

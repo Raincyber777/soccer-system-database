@@ -685,9 +685,10 @@ class LiveStreamViewSet(viewsets.ModelViewSet):
 
 
 class RegistrationViewSet(viewsets.ModelViewSet):
-    """报名与两级审核：
-    提交(school 本队) → 初审(city 本区域) → 终审(admin) → approved 自动进入公示
-    列表按角色数据域过滤；school 仅可改/删 待初审 或 已驳回 的报名件
+    """报名与三级审核：
+    提交(school 本队) → 校级初审(school_admin 本校) → 市州复审(city 本区域) → 省级终审(admin)
+    → approved 自动进入公示。列表按角色数据域过滤（省=全省 / 市=本区域 / 校管=本校 / 负责人=本队）；
+    school 仅可改/删 待校级初审 或 已驳回 的报名件
     """
 
     permission_classes = [IsAuthenticatedRole]
@@ -698,6 +699,9 @@ class RegistrationViewSet(viewsets.ModelViewSet):
             qs = Registration.objects.all()
         elif user.role == 'city':
             qs = Registration.objects.filter(city_code=user.region_code)
+        elif user.role == 'school_admin':
+            # 校级管理员数据域 = 本校球队的报名（越权防护：不 seeing 他校）
+            qs = Registration.objects.filter(team__school_id=user.school_id)
         else:
             qs = Registration.objects.filter(team__owner=user)
         qs = qs.select_related('tournament', 'team')
@@ -733,7 +737,7 @@ class RegistrationViewSet(viewsets.ModelViewSet):
         # 报名前置校验：球队需先完善球员与教练信息（各至少 1 人）方可报名
         if team is not None and (team.players.count() < 1 or team.coaches.count() < 1):
             raise ValidationError({'team': '球队需先完善球员与教练信息（各至少 1 人）后方可报名'})
-        reg = serializer.save(created_by=user, status=Registration.Status.PENDING_CITY)
+        reg = serializer.save(created_by=user, status=Registration.Status.PENDING_SCHOOL)
         log_action(self.request, f'提交了报名：{reg.team_name} → {tournament.name if tournament else ""}')
 
     def create(self, request, *args, **kwargs):
@@ -745,13 +749,13 @@ class RegistrationViewSet(viewsets.ModelViewSet):
 
     def _ensure_editable(self, instance):
         if self.request.user.role == 'school' and instance.status not in (
-            Registration.Status.PENDING_CITY, Registration.Status.REJECTED
+            Registration.Status.PENDING_SCHOOL, Registration.Status.REJECTED
         ):
             raise ValidationError({'status': '当前审核状态下不可修改或删除'})
 
     def perform_update(self, serializer):
         self._ensure_editable(serializer.instance)
-        reg = serializer.save(status=Registration.Status.PENDING_CITY)  # 重新提交回到待初审
+        reg = serializer.save(status=Registration.Status.PENDING_SCHOOL)  # 重新提交回到待校级初审
         log_action(self.request, f'修改并重新提交了报名：{reg.team_name}')
 
     def perform_destroy(self, instance):
@@ -783,6 +787,8 @@ class RegistrationViewSet(viewsets.ModelViewSet):
         return Response(RegistrationSerializer(registration, context={'request': request}).data)
 
     def _review(self, request, stage: str):
+        """三级审核统一入口：按 stage 校验状态与数据域，按赛事级别决定流转终点。
+        校级赛事：校审通过即正式通过；市州级：校审→市审即通过；省级：校审→市审→省审走满三级"""
         registration = self.get_object()
         result = request.data.get('result')
         reason = request.data.get('reason', '')
@@ -791,26 +797,38 @@ class RegistrationViewSet(viewsets.ModelViewSet):
         if result == 'reject' and not reason:
             raise ValidationError({'reason': '驳回必须填写原因'})
 
-        # 状态机校验：初审仅待初审件、终审仅待终审件，防止重复/跨级审核打乱状态
-        expected = Registration.Status.PENDING_CITY if stage == 'city' else Registration.Status.PENDING_PROVINCE
+        # 状态机校验：各环节仅处理处于本环节待审状态的件，防止重复/跨级审核打乱状态
+        expected = {
+            'school': Registration.Status.PENDING_SCHOOL,
+            'city': Registration.Status.PENDING_CITY,
+            'province': Registration.Status.PENDING_PROVINCE,
+        }[stage]
         if registration.status != expected:
             raise ValidationError({'status': '该报名件当前状态不允许此审核操作'})
 
-        # 数据域校验：city 只能审本区域
+        # 数据域校验（不可越权）：校管仅本校、市州仅本区域
+        if stage == 'school' and request.user.role == 'school_admin':
+            if registration.team is None or registration.team.school_id != request.user.school_id:
+                raise PermissionDenied('仅能审核本校球队的报名件')
         if stage == 'city' and request.user.role == 'city':
             if registration.city_code and registration.city_code != request.user.region_code:
                 raise PermissionDenied('仅能审核本区域的报名件')
 
-        if stage == 'city':
-            if result == 'approve':
-                # 校级赛事为一级审核：市州审核通过即正式通过；市州级/省级赛事提交省级终审
-                new_status = (Registration.Status.APPROVED
-                              if registration.tournament.level == Tournament.Level.SCHOOL
-                              else Registration.Status.PENDING_PROVINCE)
-            else:
-                new_status = Registration.Status.REJECTED
+        level = registration.tournament.level
+        if result == 'reject':
+            new_status = Registration.Status.REJECTED
+        elif stage == 'school':
+            # 校审通过：校级赛事一审定案；市州级/省级赛事进入市州复审
+            new_status = (Registration.Status.APPROVED
+                          if level == Tournament.Level.SCHOOL
+                          else Registration.Status.PENDING_CITY)
+        elif stage == 'city':
+            # 市审通过：市州级赛事定案；省级赛事进入省级终审
+            new_status = (Registration.Status.APPROVED
+                          if level == Tournament.Level.CITY
+                          else Registration.Status.PENDING_PROVINCE)
         else:
-            new_status = Registration.Status.APPROVED if result == 'approve' else Registration.Status.REJECTED
+            new_status = Registration.Status.APPROVED
 
         registration.status = new_status
         registration.save(update_fields=['status', 'updated_at'])
@@ -818,19 +836,23 @@ class RegistrationViewSet(viewsets.ModelViewSet):
             registration=registration, stage=stage, result=result, reason=reason,
             operator=request.user,
         )
-        if stage == 'city':
-            label = '审核通过' if registration.tournament.level == Tournament.Level.SCHOOL else '通过初审'
-        else:
-            label = '终审'
+        label = {'school': '校级初审', 'city': '市州复审', 'province': '省级终审'}[stage]
         verb = '通过' if result == 'approve' else '驳回'
         log_action(request, f'{verb}了报名件（{label}）：{registration.team_name}')
         return Response(RegistrationSerializer(registration, context={'request': request}).data)
 
+    @action(detail=True, methods=['post'], url_path='school-review')
+    def school_review(self, request, pk=None):
+        """校级初审：仅校级管理员，且只能审本校球队的报名件"""
+        if request.user.role != 'school_admin':
+            raise PermissionDenied('仅校级管理员可执行校级初审')
+        return self._review(request, stage='school')
+
     @action(detail=True, methods=['post'], url_path='first-review')
     def first_review(self, request, pk=None):
-        """市州初审：通过自动提交省级终审（两级审核制衡：初审仅市州管理员，省级只做终审）"""
+        """市州复审：市州级及以上赛事校级初审通过后进入本环节（复核仅市州管理员）"""
         if request.user.role != 'city':
-            raise PermissionDenied('仅市州管理员可执行初审')
+            raise PermissionDenied('仅市州管理员可执行复审')
         return self._review(request, stage='city')
 
     @action(detail=True, methods=['post'], url_path='final-review')

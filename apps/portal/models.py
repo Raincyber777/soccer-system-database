@@ -181,11 +181,14 @@ class Coach(PersonStatusModel):
 
 
 class Registration(models.Model):
-    """报名件：球队提交 → 市州初审 → 省级终审 → 公示"""
+    """报名件：球队提交 → 校级初审 → 市州复审 → 省级终审 → 公示
+    （三级审核链：每级赛事都从校级起步，审核层数随赛事级别递增——
+    校级赛事校审即通过，市州级到市审为止，省级走满三级）"""
 
     class Status(models.TextChoices):
-        PENDING_CITY = 'pending_city_review', '待初审'
-        PENDING_PROVINCE = 'pending_province_review', '待终审'
+        PENDING_SCHOOL = 'pending_school_review', '待校级初审'
+        PENDING_CITY = 'pending_city_review', '待市州复审'
+        PENDING_PROVINCE = 'pending_province_review', '待省级终审'
         APPROVED = 'approved', '已通过'
         REJECTED = 'rejected', '已驳回'
 
@@ -205,7 +208,7 @@ class Registration(models.Model):
     photo_zip = models.FileField('球员照片包', upload_to='registrations/photos/', blank=True)
     stamp_file = models.FileField('盖章扫描件', upload_to='registrations/stamps/', blank=True)
     status = models.CharField('审核状态', max_length=30, choices=Status.choices,
-                              default='pending_city_review', db_index=True)
+                              default='pending_school_review', db_index=True)
     submit_time = models.DateTimeField('提交时间', default=timezone.now)
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, verbose_name='提交人',
                                    on_delete=models.SET_NULL, null=True, blank=True)
@@ -249,7 +252,7 @@ class ReviewLog(models.Model):
 
     registration = models.ForeignKey(Registration, verbose_name='报名件', on_delete=models.CASCADE,
                                      related_name='review_logs')
-    stage = models.CharField('审核层级', max_length=10)  # city / province
+    stage = models.CharField('审核层级', max_length=10)  # school / city / province
     result = models.CharField('结论', max_length=10)  # approve / reject
     reason = models.TextField('原因', blank=True, default='')
     operator = models.ForeignKey(settings.AUTH_USER_MODEL, verbose_name='操作人',
