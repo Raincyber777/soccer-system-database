@@ -178,9 +178,11 @@ class AuditLogViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
             qs = qs.filter(created_at__date__gte=date_from)
         if date_to := p.get('date_to'):
             qs = qs.filter(created_at__date__lte=date_to)
-        # city 只能看本区域账号产生的日志（简化：按操作人 region 过滤）
+        # 数据域（不可越权）：city 只看本区域账号的日志；校管只看本校账号的日志
         if request.user.role == 'city':
             qs = qs.filter(user__region_code=request.user.region_code) | qs.filter(user__isnull=True)
+        elif request.user.role == 'school_admin':
+            qs = qs.filter(user__school_id=request.user.school_id) | qs.filter(user__isnull=True)
 
         page = self.paginate_queryset(qs)
         items = [

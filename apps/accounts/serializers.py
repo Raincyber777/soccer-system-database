@@ -21,8 +21,12 @@ class UserSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'username', 'role', 'role_display', 'persona', 'real_name',
             'phone', 'email', 'region_code', 'region_name', 'unit_name', 'id_card',
-            'school_name', 'id_card_masked', 'is_active', 'is_superuser', 'date_joined',
+            'school_name', 'school_code', 'id_card_masked', 'is_active', 'is_superuser', 'date_joined',
         ]
+    school_code = serializers.SerializerMethodField()
+
+    def get_school_code(self, obj) -> str:
+        return obj.school.code if obj.school else ''
         read_only_fields = ['id', 'is_superuser', 'date_joined']
 
     def validate_phone(self, value):
