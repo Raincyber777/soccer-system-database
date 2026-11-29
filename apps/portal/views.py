@@ -77,6 +77,9 @@ class TeamViewSet(viewsets.ModelViewSet):
             qs = qs.filter(group_type=group_type)
         if city := p.get('city_code'):
             qs = qs.filter(city_code=city)
+        if school_code := p.get('school_code'):
+            # 校级管理员数据域：仅本校球队（B-02）
+            qs = qs.filter(school__code=school_code)
         if name := p.get('name'):
             qs = qs.filter(name__icontains=name)
         return qs
@@ -151,6 +154,9 @@ class PlayerViewSet(PersonViewSetMixin, viewsets.ModelViewSet):
             qs = qs.filter(team_id=team)
         if group_type := p.get('group_type'):
             qs = qs.filter(team__group_type=group_type)
+        if school_code := p.get('school_code'):
+            # 校级管理员数据域：仅本校队员（B-02）
+            qs = qs.filter(school__code=school_code)
         if name := p.get('name'):
             qs = qs.filter(name__icontains=name)
         if id_card := p.get('id_card'):
@@ -179,6 +185,8 @@ class CoachViewSet(PersonViewSetMixin, viewsets.ModelViewSet):
         p = self.request.query_params
         if team := p.get('team'):
             qs = qs.filter(team_id=team)
+        if school_code := p.get('school_code'):
+            qs = qs.filter(team__school__code=school_code)
         if name := p.get('name'):
             qs = qs.filter(name__icontains=name)
         if status := p.get('status'):
@@ -457,6 +465,14 @@ class MatchViewSet(viewsets.ModelViewSet):
         return qs
 
     def perform_create(self, serializer):
+        # 重复对阵校验：相同主客队与比赛时间已存在则拒绝，防误操作重复录入（N-04）
+        home = serializer.validated_data.get('home_team')
+        away = serializer.validated_data.get('away_team')
+        match_time = serializer.validated_data.get('match_time')
+        if home and away and match_time:
+            dup = Match.objects.filter(home_team=home, away_team=away, match_time=match_time)
+            if dup.exists():
+                raise ValidationError({'detail': '相同主客队与比赛时间的对阵已存在，请勿重复录入'})
         # 计分板对接：市州级/省级赛事的对阵自动开启并生成推送密钥，校级走手动录入
         tournament = serializer.validated_data.get('tournament')
         scoreboard = bool(tournament and tournament.level != Tournament.Level.SCHOOL)
@@ -686,6 +702,26 @@ class LiveStreamViewSet(viewsets.ModelViewSet):
         return qs
 
 
+def _sync_registration_snapshot(reg):
+    """报名快照：以球队当前队员名单生成/刷新 RegistrationPlayer，并把 player_count 纠正为实际报送数。
+    保证列表「人数」与「查看材料」的名单明细永远一致（B-09）。"""
+    from apps.portal.models import RegistrationPlayer
+
+    if reg.team is None:
+        return
+    reg.registration_players.all().delete()
+    players = reg.team.players.order_by('id')
+    RegistrationPlayer.objects.bulk_create([
+        RegistrationPlayer(registration=reg, name=p.name, id_card=p.id_card,
+                           jersey_number=p.jersey_number, position=p.position)
+        for p in players
+    ])
+    count = players.count()
+    if reg.player_count != count:
+        Registration.objects.filter(id=reg.id).update(player_count=count)
+        reg.player_count = count
+
+
 class RegistrationViewSet(viewsets.ModelViewSet):
     """报名与三级审核：
     提交(school 本队) → 校级初审(school_admin 本校) → 市州复审(city 本区域) → 省级终审(admin)
@@ -740,6 +776,7 @@ class RegistrationViewSet(viewsets.ModelViewSet):
         if team is not None and (team.players.count() < 1 or team.coaches.count() < 1):
             raise ValidationError({'team': '球队需先完善球员与教练信息（各至少 1 人）后方可报名'})
         reg = serializer.save(created_by=user, status=Registration.Status.PENDING_SCHOOL)
+        _sync_registration_snapshot(reg)
         log_action(self.request, f'提交了报名：{reg.team_name} → {tournament.name if tournament else ""}')
 
     def create(self, request, *args, **kwargs):
@@ -758,6 +795,7 @@ class RegistrationViewSet(viewsets.ModelViewSet):
     def perform_update(self, serializer):
         self._ensure_editable(serializer.instance)
         reg = serializer.save(status=Registration.Status.PENDING_SCHOOL)  # 重新提交回到待校级初审
+        _sync_registration_snapshot(reg)
         log_action(self.request, f'修改并重新提交了报名：{reg.team_name}')
 
     def perform_destroy(self, instance):
@@ -1048,6 +1086,22 @@ def selection_public(request):
         }
         for rec in page
     ]
+    # 合并历史「最佳球员」公示数据（SelectionBest 已公示的记录同样在门户公示区展示）
+    seen = {(i['player_name'], i['group_type']) for i in items}
+    for best in SelectionBest.objects.filter(status='publicized').select_related('player', 'player__team'):
+        key = (best.player.name, best.group_type)
+        if key not in seen:
+            items.append({
+                'id': 100000 + best.id,
+                'player_name': best.player.name,
+                'team_name': best.player.team.name if best.player.team else '',
+                'school_name': '',
+                'group_type': best.group_type,
+                'group_type_display': best.get_group_type_display(),
+                'technical': '',
+                'physical': '',
+                'total': str(best.total),
+            })
     return Response(items)
 
 
