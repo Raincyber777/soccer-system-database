@@ -66,6 +66,50 @@ class IsSchoolAdminRole(BasePermission):
 
 def apply_region_scope(user, queryset, field='city_code'):
     """数据域过滤：city 只看本区域，admin/其他看全部（列表侧再按需收紧）"""
-    if user.is_authenticated and user.role == 'city' and user.region_code:
-        return queryset.filter(**{field: user.region_code})
+    if user.is_authenticated and user.role == 'city':
+        return queryset.filter(**{field: user.region_code}) if user.region_code else queryset.none()
     return queryset
+
+
+def check_team_write(user, team):
+    """写入关联对象时同样检查目标球队，防止更换外键绕过列表数据域。"""
+    from rest_framework.exceptions import PermissionDenied
+    if user.role == 'admin':
+        return
+    if team and user.role == 'city' and user.region_code and team.city_code == user.region_code:
+        return
+    if team and user.role == 'school' and team.owner_id == user.id:
+        return
+    raise PermissionDenied('无权维护该球队的数据')
+
+
+def check_match_write(user, match=None, home=None, away=None):
+    """比赛管理统一授权（BUG-05）：admin 全省；city 限参赛双方含本区域球队的比赛。
+
+    供对阵、赛果、进球、判罚、裁判、直播条目、技术统计、计分板配置等子资源统一复用，
+    防止各视图各自校验造成部分数据域放行。
+    """
+    from rest_framework.exceptions import PermissionDenied
+    if not (user and user.is_authenticated):
+        raise PermissionDenied('请先登录')
+    if user.role == 'admin':
+        return
+    if user.role == 'city':
+        teams = [t for t in (home, away) if t is not None]
+        if not teams and match is not None:
+            teams = [t for t in (match.home_team, match.away_team) if t is not None]
+        if user.region_code and teams and any(t.city_code == user.region_code for t in teams):
+            return
+    raise PermissionDenied('无权管理该场比赛的数据')
+
+
+def scope_personnel(user, qs, prefix='team__'):
+    if not user.is_authenticated:
+        return qs
+    if user.role == 'city':
+        return qs.filter(**{prefix + 'city_code': user.region_code}) if user.region_code else qs.none()
+    if user.role == 'school_admin':
+        return qs.filter(**{prefix + 'school_id': user.school_id}) if user.school_id else qs.none()
+    if user.role == 'school':
+        return qs.filter(**{prefix + 'owner_id': user.id})
+    return qs

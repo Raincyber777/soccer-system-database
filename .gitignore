@@ -11,6 +11,8 @@ venv/
 # 数据库与媒体（本地上传文件不入库）
 db.sqlite3
 media/
+private_files/
+.local-review/
 
 # IDE
 .idea/

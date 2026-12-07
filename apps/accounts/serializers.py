@@ -3,9 +3,11 @@ import re
 from django.contrib.auth import get_user_model
 from rest_framework import serializers
 
+from apps.common.validators import validate_id_card
+
 User = get_user_model()
 
-ALLOWED_REGISTER_ROLES = ('school', 'athlete', 'coach', 'school_admin')
+ALLOWED_REGISTER_ROLES = ('school', 'athlete', 'coach')
 
 
 class UserSerializer(serializers.ModelSerializer):
@@ -23,11 +25,14 @@ class UserSerializer(serializers.ModelSerializer):
             'phone', 'email', 'region_code', 'region_name', 'unit_name', 'id_card',
             'school_name', 'school_code', 'id_card_masked', 'is_active', 'is_superuser', 'date_joined',
         ]
+        read_only_fields = ['id', 'is_superuser', 'date_joined']
     school_code = serializers.SerializerMethodField()
 
     def get_school_code(self, obj) -> str:
         return obj.school.code if obj.school else ''
-        read_only_fields = ['id', 'is_superuser', 'date_joined']
+
+    def validate_id_card(self, value):
+        return validate_id_card(value) if value else value
 
     def validate_phone(self, value):
         # 手机号防呆：填了就必须是 11 位、1 开头的数字（ZQ010）
@@ -72,8 +77,6 @@ class RegisterSerializer(serializers.ModelSerializer):
         from apps.common.models import School
 
         school_code = attrs.pop('school_code', '')
-        if attrs.get('role') == 'school_admin' and not school_code:
-            raise serializers.ValidationError({'school_code': '校级管理员注册必须绑定任职学校'})
         if school_code:
             school = School.objects.filter(code=school_code, is_active=True).first()
             if not school:
@@ -89,15 +92,6 @@ class RegisterSerializer(serializers.ModelSerializer):
         # 球队负责人把所属单位定为学校，便于展示与归属
         if school and user.role == 'school':
             user.unit_name = school.name
-        # 校级管理员：绑定本校、归属学校所在市州（供市州数据域可见），
-        # 注册后处于待审核态（is_active=False），由市州管理员审核激活后方可登录
-        if school and user.role == 'school_admin':
-            user.school = school
-            user.school_name = school.name
-            user.unit_name = school.name
-            user.region_code = school.city_code
-            user.region_name = school.city_name
-            user.is_active = False
         user.save()
         return user
 
@@ -106,10 +100,30 @@ class UserCreateSerializer(serializers.ModelSerializer):
     """管理员开户（city 自动归属本区域）"""
 
     password = serializers.CharField(write_only=True, min_length=6)
+    school_code = serializers.CharField(write_only=True, required=False, allow_blank=True)
 
     class Meta:
         model = User
-        fields = ['username', 'password', 'real_name', 'role', 'unit_name', 'phone', 'region_code']
+        fields = ['username', 'password', 'real_name', 'role', 'unit_name', 'phone', 'region_code', 'school_code']
+
+    def validate(self, attrs):
+        from apps.common.models import School
+
+        request = self.context.get('request')
+        code = attrs.pop('school_code', '')
+        if request and request.user.role == 'city' and attrs.get('role') not in (
+            'school', 'athlete', 'coach', 'school_admin', 'personal'
+        ):
+            raise serializers.ValidationError({'role': '市州管理员只能创建用户端及校级管理员账号'})
+        if attrs.get('role') == 'school_admin':
+            school = School.objects.filter(code=code, is_active=True).first() if code else None
+            if not school:
+                raise serializers.ValidationError({'school_code': '创建校级管理员必须选择已启用的学校'})
+            if request and request.user.role == 'city' and school.city_code != request.user.region_code:
+                raise serializers.ValidationError({'school_code': '只能为本市州学校创建校级管理员'})
+            attrs.update(school=school, school_name=school.name, unit_name=school.name,
+                         region_code=school.city_code, region_name=school.city_name)
+        return attrs
 
     def validate_username(self, value):
         if User.objects.filter(username=value).exists():

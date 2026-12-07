@@ -3,6 +3,8 @@ from django.conf import settings
 from django.db import models
 from django.utils import timezone
 
+from apps.common.private_storage import private_storage
+
 
 class GroupType(models.TextChoices):
     PRIMARY = 'primary', '小学组'
@@ -45,6 +47,21 @@ class Tournament(models.Model):
 
     def __str__(self):
         return self.name
+
+    @property
+    def registration_status(self):
+        now = timezone.now()
+        if self.status in (self.Status.ONGOING, self.Status.FINISHED):
+            return 'closed'
+        if self.sign_end_at and now > self.sign_end_at:
+            return 'closed'
+        if self.sign_start_at and now < self.sign_start_at:
+            return 'not_started'
+        return 'open' if self.status == self.Status.SIGNING else 'not_started'
+
+    @property
+    def registration_status_display(self):
+        return {'not_started': '报名未开始', 'open': '报名中', 'closed': '报名已截止'}[self.registration_status]
 
 
 class Team(models.Model):
@@ -204,9 +221,13 @@ class Registration(models.Model):
     player_count = models.IntegerField('参赛队员数', default=0)
     coach_name = models.CharField('带队教练', max_length=30, blank=True, default='')
     remark = models.TextField('备注', blank=True, default='')
-    player_excel = models.FileField('球员信息Excel', upload_to='registrations/excel/', blank=True)
-    photo_zip = models.FileField('球员照片包', upload_to='registrations/photos/', blank=True)
-    stamp_file = models.FileField('盖章扫描件', upload_to='registrations/stamps/', blank=True)
+    # 私密附件（BUG-01）：独立私有存储，不经 /media/ 公开；受控下载走 /api/registrations/{id}/files/{field}/
+    player_excel = models.FileField('球员信息Excel', upload_to='registrations/excel/', blank=True,
+                                    storage=private_storage)
+    photo_zip = models.FileField('球员照片包', upload_to='registrations/photos/', blank=True,
+                                 storage=private_storage)
+    stamp_file = models.FileField('盖章扫描件', upload_to='registrations/stamps/', blank=True,
+                                  storage=private_storage)
     status = models.CharField('审核状态', max_length=30, choices=Status.choices,
                               default='pending_school_review', db_index=True)
     submit_time = models.DateTimeField('提交时间', default=timezone.now)
@@ -218,6 +239,9 @@ class Registration(models.Model):
         db_table = 'portal_registration'
         verbose_name = '报名件'
         ordering = ['-submit_time']
+        constraints = [
+            models.UniqueConstraint(fields=['tournament', 'team'], name='unique_tournament_team_registration'),
+        ]
 
     def __str__(self):
         return f'{self.team_name} · {self.tournament.name}'
@@ -458,6 +482,7 @@ class MatchEvent(models.Model):
     minute = models.IntegerField('分钟', null=True, blank=True)
     type = models.CharField('类型', max_length=20, choices=Type.choices, default='text')
     content = models.CharField('播报内容', max_length=255)
+    images = models.JSONField('播报图片', default=list, blank=True)
     published_at = models.DateTimeField('发布时间', default=timezone.now)
 
     class Meta:
@@ -627,6 +652,7 @@ class BestLineup(models.Model):
     """最佳阵容（含球员明细）"""
 
     title = models.CharField('标题', max_length=100)
+    image = models.CharField('阵容图片', max_length=500, blank=True, default='')
     tournament_name = models.CharField('赛事名称', max_length=100, blank=True, default='')
     group_type = models.CharField('组别', max_length=20, choices=GroupType.choices, blank=True, default='')
     formation = models.CharField('阵型', max_length=20, blank=True, default='')
@@ -729,3 +755,49 @@ class SelectionBest(models.Model):
     @property
     def team_name(self) -> str:
         return self.player.team.name if self.player.team else ''
+
+
+class PlayerBinding(models.Model):
+    """账号与球员的验证绑定（BUG-04）：账号-球员关系必须由服务端验证建立并留痕，
+    个人自填身份证不再直接作为已认证关系参与统计。"""
+
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, verbose_name='账号',
+                             on_delete=models.CASCADE, related_name='player_bindings')
+    player = models.ForeignKey(Player, verbose_name='球员', on_delete=models.CASCADE,
+                               related_name='account_bindings')
+    verified_at = models.DateTimeField('验证时间', default=timezone.now)
+    verified_by = models.ForeignKey(settings.AUTH_USER_MODEL, verbose_name='验证人',
+                                     on_delete=models.SET_NULL, null=True, blank=True,
+                                     related_name='verified_bindings')
+    is_active = models.BooleanField('生效', default=True)
+    created_at = models.DateTimeField('创建时间', auto_now_add=True)
+    updated_at = models.DateTimeField('更新时间', auto_now=True)
+
+    class Meta:
+        db_table = 'portal_player_binding'
+        verbose_name = '账号球员绑定'
+        constraints = [
+            models.UniqueConstraint(fields=['user'], name='unique_user_player_binding'),
+        ]
+
+    def __str__(self):
+        return f'{self.user.username} → {self.player.name}'
+
+
+class UserMaterial(models.Model):
+    """个人材料台账（BUG-20）：履历/学籍材料的归属化存储，文件走私有存储与受控下载。"""
+
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, verbose_name='归属账号',
+                             on_delete=models.CASCADE, related_name='materials')
+    scene = models.CharField('材料场景', max_length=30)
+    title = models.CharField('标题', max_length=100, blank=True, default='')
+    file = models.FileField('材料文件', upload_to='user-materials/', storage=private_storage)
+    created_at = models.DateTimeField('上传时间', auto_now_add=True)
+
+    class Meta:
+        db_table = 'portal_user_material'
+        verbose_name = '个人材料'
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f'{self.user.username} · {self.scene} · {self.title or self.file.name}'

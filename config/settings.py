@@ -103,6 +103,9 @@ STATIC_URL = '/static/'
 STATIC_ROOT = BASE_DIR / 'static_root'
 MEDIA_URL = '/media/'
 MEDIA_ROOT = BASE_DIR / 'media'
+# 私密附件（报名材料/个人履历材料）独立存储：不在 MEDIA_ROOT 下、不经 /media/ 公开伺服，
+# 仅通过带业务鉴权的受控下载接口读取（BUG-01）
+PRIVATE_ROOT = BASE_DIR / 'private_files'
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 

@@ -1,10 +1,14 @@
 """异常 → 统一业务码信封：HTTP 语义保留（401/403/404…），信封 code 按 §0.2 业务码映射"""
+import logging
 import time
 import traceback
 import uuid
 
+from django.conf import settings
 from rest_framework import exceptions as drf_exceptions
 from rest_framework.views import exception_handler
+
+logger = logging.getLogger(__name__)
 
 
 def _business_code(status: int) -> int:
@@ -36,13 +40,17 @@ def _flatten(detail):
 def envelope_exception_handler(exc, context):
     response = exception_handler(exc, context)
     if response is None:
-        # 未捕获异常：打日志、返回 500 信封
-        traceback.print_exc()
+        # 未捕获异常：详细堆栈只进服务端日志（BUG-15），生产不回传内部异常细节；
+        # 响应只带 trace_id 便于按 ID 关联日志定位
+        trace_id = uuid.uuid4().hex
+        logger.exception('未捕获异常 trace_id=%s', trace_id)
+        if not settings.DEBUG:
+            traceback.print_exc()
         response_data = {
             'code': 50000,
             'message': '服务器内部错误',
-            'data': {'detail': str(exc)},
-            'trace_id': uuid.uuid4().hex,
+            'data': {'detail': str(exc)} if settings.DEBUG else {'trace_id': trace_id},
+            'trace_id': trace_id,
             'timestamp': int(time.time()),
         }
         from rest_framework.response import Response

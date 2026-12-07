@@ -2,7 +2,7 @@
 from django.contrib.auth import authenticate, get_user_model
 from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action, api_view, permission_classes
-from rest_framework.exceptions import APIException, NotAuthenticated
+from rest_framework.exceptions import APIException, NotAuthenticated, PermissionDenied
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -110,13 +110,16 @@ class UserViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.Creat
     def get_queryset(self):
         qs = User.objects.all().order_by('-date_joined')
         p = self.request.query_params
-        if keyword := p.get('keyword'):
+        if keyword := (p.get('keyword') or p.get('search')):
             qs = qs.filter(username__icontains=keyword) | qs.filter(real_name__icontains=keyword)
         if role := p.get('role'):
             qs = qs.filter(role=role)
         if status := p.get('status'):
             qs = qs.filter(is_active=status == 'active')
-        return apply_region_scope(self.request.user, qs, field='region_code')
+        if self.request.user.role == 'city':
+            qs = (qs.filter(region_code=self.request.user.region_code).exclude(role__in=('admin', 'city', 'province'))
+                  if self.request.user.region_code else qs.none())
+        return qs
 
     def get_serializer_class(self):
         return UserCreateSerializer if self.action == 'create' else UserSerializer
@@ -129,6 +132,14 @@ class UserViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.Creat
         instance.delete()
 
     def perform_update(self, serializer):
+        if self.request.user.role == 'city':
+            data = serializer.validated_data
+            if data.get('role', serializer.instance.role) not in ('school', 'athlete', 'coach', 'school_admin', 'personal'):
+                raise PermissionDenied('市州管理员不能授予省市级管理权限')
+            if data.get('region_code', serializer.instance.region_code) != self.request.user.region_code:
+                raise PermissionDenied('不能将账号转移到其他市州')
+            if data.get('role', serializer.instance.role) == 'school_admin' and not serializer.instance.school_id:
+                raise PermissionDenied('校级管理员必须通过绑定学校开户')
         instance = serializer.save()
         log_action(self.request, f'更新了账户 {instance.username} 的资料')
 
@@ -164,7 +175,11 @@ class AuditLogViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
     """操作日志：管理端可查"""
 
     serializer_class = None
-    permission_classes = [IsStaffRole]
+    def get_permissions(self):
+        if self.request.user.is_authenticated and self.request.user.role == 'school_admin':
+            from apps.common.permissions import IsAuthenticatedRole
+            return [IsAuthenticatedRole()]
+        return [IsStaffRole()]
 
     def get_queryset(self):
         return AuditLog.objects.all()
@@ -172,7 +187,7 @@ class AuditLogViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
     def list(self, request, *args, **kwargs):
         qs = self.get_queryset()
         p = request.query_params
-        if keyword := p.get('keyword'):
+        if keyword := (p.get('keyword') or p.get('search')):
             qs = qs.filter(account__icontains=keyword) | qs.filter(action__icontains=keyword)
         if date_from := p.get('date_from'):
             qs = qs.filter(created_at__date__gte=date_from)
@@ -183,6 +198,9 @@ class AuditLogViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
             qs = qs.filter(user__region_code=request.user.region_code) | qs.filter(user__isnull=True)
         elif request.user.role == 'school_admin':
             qs = qs.filter(user__school_id=request.user.school_id) | qs.filter(user__isnull=True)
+        if ((request.user.role == 'city' and not request.user.region_code)
+                or (request.user.role == 'school_admin' and not request.user.school_id)):
+            qs = qs.none()
 
         page = self.paginate_queryset(qs)
         items = [
